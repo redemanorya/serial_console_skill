@@ -5,11 +5,12 @@ description: >
   firmware logs, and send serial test commands through the running GUI.
 ---
 
-# serial console 串口调试
+# serial console 串口调试（Windows 通用版）
 
 ## 何时调用此 Skill
 
-- 读取 serial console 的串口日志，分析启动、复位或固件运行状态。
+- 读取串口日志，验证烧录后的启动顺序，排查反复复位、卡死、HardFault、断言和外设初始化失败。
+- 对照设备协议、日志打印点和可用的固件源码，分析 HCI、ACL/L2CAP、LMP 帧及混行告警。
 - 通过已确认的 COM 口和设备协议发送测试帧，再检查响应。
 - 查询 GUI 已打开的会话或导出串口日志。
 
@@ -25,7 +26,9 @@ description: >
 | 终端交互（SSH/CMD） | ✅ | ✅ |
 | AI Agent 调用 | ❌ | ✅ 唯一 |
 
-> **原则**: GUI 是给人看的，CLI 是给 AI/脚本用的。所有自动化操作必须走 CLI。
+> GUI 持有串口，自动化通过配套 CLI 和本机 IPC 进行。IPC 失败时先查 GUI、用户会话和权限，不用 pySerial 绕过 GUI 抢占串口。
+>
+> **只读任务**保留现有连接和显示设置。不发送、不复位、不清空或暂停日志、不重连、不切换 DTR/RTS。仅在用户已授权相应操作且目标明确时执行写入或变更。下文的命令按需选用，勿整篇顺序执行。
 
 ## 定位本机 CLI
 
@@ -41,7 +44,12 @@ if ($env:SERIAL_MONITOR_CLI) {
     $CLI = $env:SERIAL_MONITOR_CLI
 } else {
     $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B8F7A3D2-9C4E-4A1B-8F6D-3E2C5A7B9D1F}_is1'
-    $registeredDir = Get-ItemPropertyValue -LiteralPath $uninstallKey -Name InstallLocation -ErrorAction SilentlyContinue
+    $registeredDir = $null
+    try {
+        $registeredDir = Get-ItemPropertyValue -LiteralPath $uninstallKey -Name InstallLocation -ErrorAction Stop
+    } catch {
+        # 未安装、安装信息不完整或无法读取注册表时，继续查找默认目录和便携包。
+    }
     $directories = @($registeredDir, (Join-Path $env:LOCALAPPDATA 'Programs\serial_console'))
     if ($env:EMBER_TOOL) {
         $dist = Join-Path $env:EMBER_TOOL 'dist'
@@ -83,13 +91,21 @@ $GUI = Join-Path (Split-Path -LiteralPath $CLI) 'serial-monitor.exe'
 
 ## 检查 GUI 和 IPC
 
-1. 从开始菜单打开 **serial console**，便携版可直接打开定位到的 `serial-monitor.exe`。
-2. 列出会话确认 IPC 已连接，然后按需要查询目标串口。把示例中的 `COM7` 换成实际端口。
+1. 确认同目录 GUI 已运行，在关于界面核对版本。需要用户启动时，安装版从开始菜单打开，便携版打开定位到的 `serial-monitor.exe`。
+2. 查询设备、会话和目标端口。将下方 `COM7` 换成实际端口，后续示例沿用 `$port`。
 
 ```powershell
+& $CLI --version
+& $CLI --help
+& $CLI --list
 & $CLI --list-tabs --json
-& $CLI --get-status -p COM7 --json
+$port = 'COM7'
+& $CLI --get-status -p $port --json
 ```
+
+核对 `success=true`、`data.port` 与目标一致、`data.tab_type=serial`。实时监听、等待和发送还要求 `data.connected=true`。断开时若仍能读到缓存，注明是历史记录。
+
+`--list` 只列出可用设备。会话列表的类型在 `data.tabs[].type`，指定串口的状态查询用 `data.tab_type`。找不到目标时先核对端口和会话，不自动改用当前 Tab。
 
 出现 IPC 权限错误时，先确认 GUI 和 Agent 在同一台电脑及同一 Windows 用户会话下运行，再检查 Agent 是否有权限运行本机 CLI 和访问 IPC。云端执行环境需要本机代理才能访问这个 IPC。
 
@@ -97,16 +113,16 @@ $GUI = Join-Path (Split-Path -LiteralPath $CLI) 'serial-monitor.exe'
 
 ## 选择日志读取方式
 
-- 用户只说“读一下日志”时，先读取目标串口当前缓存的最近记录。用 `& $CLI --get-logs 100 -p $port --json` 可一次读取最近 100 条，单次最多 500 条。先将 `$port` 设为已确认的串口。
-- 用户要求持续观察时，说明采样时长或停止条件。单独使用 `& $CLI -p $port --json` 会持续监听。需要对照蓝牙解析结果时，分批读取缓存并检查窗口重叠，保留原始顺序，对缺口单独说明。
-- 等待特定事件时使用下一节的等待命令。只读任务保持现有连接与显示设置，不清空日志、不发指令、不切换 DTR 或 RTS。
+- **查看当前日志**。用户只说“读一下日志”时，执行 `& $CLI --get-logs 100 -p $port --json`，一次读取最近 100 条缓存后结束。按需调整条数，单次最多返回 500 条。说明缓存覆盖的时间范围。
+- **持续采样**。用户要求持续观察时，先明确时长或停止条件。用 `& $CLI -p $port --json` 监听新日志，满足条件后结束该 CLI。只解析有效的 JSON 行，按端口和字段区分日志、连接状态与启停提示。
+- **跟踪蓝牙解析**。分批查询 `--get-hci` 和 `--get-logs`，按时间戳、方向、原始字节及相邻记录顺序匹配重叠区。窗口内的 `row` 会变化，重复帧也可能真实存在。没有可靠重叠时标明可能的缺口，不直接累加每批的帧数。
+- **等待特定事件**。只关心下一次出现的文本或字节时，使用下一节的等待命令。已发生的事件查缓存。
 
 ## 按事件等待新数据（v2.0.2 起）
 
 先核对同目录 GUI 和 CLI 的版本与端口。用 `& $CLI --help` 检查是否支持 `--wait-for`。等待时保持当前 CLI 进程运行，给外层命令预留比 `--timeout` 更长的执行时间。只有等待命令运行期间才会监听，没有后台唤醒 Agent 的服务。
 
 ```powershell
-$port = 'COM5'
 & $CLI -p $port --get-status --json
 & $CLI -p $port --wait-for "LineIn Play Init" --timeout 15 --json
 & $CLI -p $port --wait-hex "04 0E 04 01 03 0C 00" --timeout 5 --json
@@ -125,8 +141,8 @@ $port = 'COM5'
 | 命令 | 说明 |
 |------|------|
 | `& $CLI --list` | 列出可用串口设备 |
-| `& $CLI --get-status` | 显示当前连接状态（含 Tab 索引、类型、RX/TX 统计） |
-| `& $CLI --get-logs N` | 获取最近 N 条日志，单次最多 500 条，建议指定 -p PORT |
+| `& $CLI --get-status -p PORT --json` | 查询指定串口的连接状态、Tab 索引、类型和 RX/TX 统计 |
+| `& $CLI --get-logs N -p PORT --json` | 读取指定串口最近 N 条日志，单次最多 500 条 |
 | `& $CLI --get-hci N -p PORT --json` | 从最近 N 条记录读取 HCI、ACL/L2CAP、LMP 解析结果 |
 | `& $CLI --list-tabs` | 列出所有 Tab（串口/终端/SSH） |
 
@@ -152,12 +168,12 @@ $port = 'COM5'
 
 | 命令 | 说明 |
 |------|------|
-| `& $CLI --clear` | 清空 GUI 日志缓冲区（需配合 `-p PORT`） |
-| `& $CLI --pause` | 暂停日志输出（日志继续缓冲但不刷新到 GUI） |
-| `& $CLI --resume` | 恢复日志输出 |
+| `& $CLI --clear -p PORT` | 清空指定串口的 GUI 日志 |
+| `& $CLI --pause -p PORT` | 暂停指定会话的日志显示，接收数据仍进缓冲 |
+| `& $CLI --resume -p PORT` | 恢复指定会话的日志显示 |
 | `& $CLI -p PORT -f "KEYWORD"` | 实时监听 + 过滤关键词 |
 | `& $CLI -p PORT --hex` | HEX 显示模式（原始字节可视化） |
-| `& $CLI -p PORT --json` | JSON 输出模式（每行一个 JSON 对象，供 AI 解析） |
+| `& $CLI -p PORT --json` | 持续监听，逐行识别日志 JSON 和状态通知 |
 | `& $CLI -p PORT -o FILE` | 监听并同时保存日志到文件 |
 | `& $CLI -p PORT --no-timestamp` | 不显示时间戳 |
 
@@ -165,13 +181,14 @@ $port = 'COM5'
 
 | 命令 | 说明 |
 |------|------|
-| `& $CLI --create-terminal [SHELL]` | 创建本地终端 Tab（默认 cmd.exe），返回 tab_index |
-| `& $CLI --create-ssh TARGET` | 创建 SSH 终端（`user@host` 格式） |
-| `& $CLI --ssh-host HOST --ssh-user USER` | SSH 连接参数（替代 `--create-ssh TARGET`） |
-| `& $CLI --ssh-port PORT` | SSH 端口（默认 22） |
+| `& $CLI --create-terminal cmd.exe` | 创建本地终端 Tab，返回 `tab_index` |
+| `& $CLI --create-ssh user@host --ssh-port 22` | 创建指定主机和端口的 SSH 终端 |
+| `& $CLI --create-ssh HOST --ssh-user USER` | 创建 SSH 终端并分别传入主机、用户名 |
 | `& $CLI --terminal-input TEXT --tab-index N` | 向终端 Tab N 发送文本（自动追加 `\r\n`） |
 | `& $CLI --subscribe-tab INDEX` | 订阅终端 Tab 输出 → 进入终端交互模式 |
 | `& $CLI --subscribe-tab INDEX --raw-output` | 终端交互 + 原始字节模式（完整 ANSI 体验） |
+
+创建 SSH 会话必须使用 `--create-ssh`。`--ssh-host`、`--ssh-user` 和 `--ssh-port` 只提供参数，单独使用不会创建会话。默认端口为 22。
 
 ---
 
@@ -180,7 +197,7 @@ $port = 'COM5'
 ### 串口交互模式 (`--cli`)
 
 ```powershell
-& $CLI -p COM7 --cli
+& $CLI -p $port --cli
 ```
 
 进入后可用命令：
@@ -237,21 +254,17 @@ $port = 'COM5'
 ### 1. 建立连接
 
 ```powershell
-# 确认 GUI 已连接目标串口
-& $CLI --get-status
-
-# 如未连接，通过 CLI 连接（串口需要确认实际串口，这里以 `COM5` 为例，并且支持自定义波特率）
-& $CLI --connect COM5 --baudrate 115200
+& $CLI --get-status -p $port --json
+# 仅在已授权连接且端口和波特率已确认时使用，随后重新查询状态。
+# & $CLI --connect $port --baudrate 115200
 ```
 
 ### 2. 抓取并分析启动日志
 
-```powershell
-# 设备启动后读取目标端口的日志
-# 若启动标志即将出现，先运行上面的等待命令。已经启动则直接读取缓存。
+设备已启动时读取缓存。若启动标志即将出现，先启动等待命令。
 
-# 获取启动日志
-& $CLI --get-logs 80 -p COM5
+```powershell
+& $CLI --get-logs 80 -p $port --json
 ```
 
 **日志分析关注点**（通用，也可以根据开发者具体说明进行判断）：
@@ -264,26 +277,25 @@ $port = 'COM5'
 | 外设初始化是否完成 | 查找各模块 init / power-on 日志 |
 | 是否有 HardFault / assert | 查找异常、错误关键字 |
 
-> **经验**: 如果启动日志有规律地中断并重复，说明存在看门狗或其他周期性复位。
-> 中断点之后到复位之间的代码即为阻塞/崩溃位置。
+> 启动日志周期性中断时，记录重复周期、最后一条稳定日志和缺失的下一步。结合复位标志、看门狗配置及对应源码验证原因。缓存截断或日志未刷出也可能造成缺行，不能仅凭最后一行确定崩溃点。
 
 ### 3. 添加定位日志
 
-如果启动日志不足以定位问题，在可疑代码路径中添加调试打印：
+若现有日志不足且任务允许修改固件，在可疑路径前后增加带编号的调试打印。
 
 ```c
 // 嵌入式调试打印示例 (根据实际平台调整 printf / SEGGER_RTT / UART)
 printf("[TRACE] function_name: checkpoint N\n");
 ```
 
-重新编译烧录后回到步骤 2，根据新增日志缩小问题范围。
+获得烧录授权并核对目标板后再重新编译烧录。回到步骤 2，对比新增检查点。
 
 ### 4. 发送测试命令
 
-> ⚠️ **执行到本步骤时，核对以下信息，缺少必要参数时再询问用户**：
+> 发送前核对以下信息。沿用已确认的值，只询问缺失且会影响发送或判定的内容。
 >
 > 1. **通信协议格式** — 帧头、长度、命令字、校验方式？（以Hex发送还是ASCII形式发送）
-> 2. **当前可用的 COM 口号和波特率** — 使用 `& $CLI --list` 确认
+> 2. **目标串口和波特率** — 用 `--get-status -p PORT --json` 核对连接，从 GUI 配置或固件确认波特率。
 > 3. **需要测试的具体命令列表** — 按优先级排列
 > 4. **每发一条命令后的等待时间** — 设备处理命令需要多久？
 > 5. **预期的正常响应格式** — 返回值范围、状态码含义？
@@ -293,7 +305,6 @@ printf("[TRACE] function_name: checkpoint N\n");
 仅在已获授权且已核对协议时使用。将 `$confirmedFrame` 和 `$expectedReply` 分别设为确认过的请求及响应 HEX 字节。用同一条命令等待响应，避免发完再启动监听时错过快速回复。文本命令使用 `--send` 时自动追加 CRLF。
 
 ```powershell
-$port = 'COM5'
 & $CLI -p $port --send-hex $confirmedFrame --wait-hex $expectedReply --timeout 5 --json
 ```
 
@@ -303,7 +314,7 @@ $port = 'COM5'
 
 在返回的日志中确认：
 - 命令是否被正确解析（查找命令名/ID 对应的日志）
-- 响应帧是否返回（二进制响应可能在日志中显示为乱码，这是正常的——`FF 55` 在文本模式下显示为 `�U`）
+- 响应帧是否返回。用 `--get-logs` 的 `data.entries[].raw_hex` 核对原始字节。只按接收顺序拼接同一端口、同一响应的连续 RX 片段，排除 TX 回显，核验帧边界、长度、命令 ID、状态和协议规定的校验字段。
 - 业务逻辑是否正确执行（查找对应的功能模块日志）
 
 ---
@@ -314,11 +325,11 @@ $port = 'COM5'
 
 新建会话或更改配置时，可用「自定义…」输入 1–2147483647 的整数，或用「管理波特率…」添加、删除、升序排列并选择回填。实际支持范围取决于设备和驱动。
 
-CLI 也可指定驱动支持的波特率。
+确认已授权建立连接后，按设备和驱动支持的波特率选择一条命令。
 
 ```powershell
-& $CLI --connect COM7 --baudrate 500000   # 自定义波特率
-& $CLI --connect COM7 --baudrate 2000000   # 高速波特率
+& $CLI --connect $port --baudrate 500000   # 自定义波特率
+& $CLI --connect $port --baudrate 2000000   # 高速波特率
 ```
 
 ### 更改串口配置 (无需重建会话)
@@ -335,18 +346,20 @@ CLI 也可指定驱动支持的波特率。
 
 ### 读取蓝牙结构化日志（v2.0.2）
 
-先用 `& $CLI --help` 确认含有 `--get-hci`，并使用同一套 GUI 和 CLI。以下示例的 COM9 需换为已确认的目标串口。
+先用 `& $CLI --help` 确认含有 `--get-hci`，并使用同一套 GUI 和 CLI。
 
 ```powershell
-& $CLI --get-hci 120 -p COM9 --json
+& $CLI --get-hci 120 -p $port --json
 ```
 
 - 这是只读 IPC 查询，无需打开 GUI 的解析开关。单独调用，必须传 `-p PORT`。N 为最近 1–500 条缓存记录，结果不受暂停和显示筛选影响。
 - 先检查 `success`，再看 `data.port`、`data.scanned_count`、`data.frame_count` 和 `data.frames[]`。没有可识别帧时返回空数组。旧版 GUI 不支持该命令时回退到 `--get-logs N -p PORT --json`。
 - 每帧含 `row`（当前窗口内从 0 开始的首行）、`line_count`、`timestamp`、`protocol`、`type`、`direction`、`source`、`raw`、`complete`、`title` 和 `fields`。按帧类型读取 `opcode`、`event_code`、`handle`、`status`、`link_quality`、`rssi`、`cid` 等可选字段。链路质量是无符号值，与带符号 RSSI 分开处理。
 - `source=text` 时 `direction` 来自设备打印的方向标签，可能为空。电脑收到的日志（`serial_level=RX`）可以描述设备的 TX。不要据此推断电脑发送了命令。`raw` 是提取的协议字节，核对原串口内容请读取 `--get-logs` 的 `raw_hex`。
-- `complete=false` 表示字节不足，核对 `size` 和 `expected_size`，等待后续日志再查询。若窗口切掉了帧头，增大 N 重读。不要自行补字节或自动重发。
-- `header_incomplete=true` 时，`expected_size` 仅表示帧头长度。遇到 `mixed_log=true` 或 `validation=invalid`，对照原文报告 `warnings`。把 `context_hint` 和 `candidate_raw` 作为推测单独列出，不覆盖 `raw`，也不把候选计作完整帧。
+- `complete` 只说明结构是否完整。若为 `false`，对照 `size` 与 `expected_size`。当 `header_incomplete=true` 时，后者仅表示帧头长度。窗口截断时扩大 N 重查，缺少后续字节时等新日志，不补字节或重发。
+- 分开报告 `validation` 和 `warnings`。已检查的参数通过校验为 `valid`，违规为 `invalid`，未覆盖为 `unchecked`，结构不全为 `incomplete`。对 SET_AFH、CHANNEL_CLASSIFICATION 等帧列出具体参数告警。
+- 发现 `mixed_log=true` 时，保留原文和 `raw`，列出混行告警。将 `context_hint` 和 `candidate_raw` 单列为推测，不能覆盖原始字节或计作额外的完整帧。`data.frame_count` 包含解析出的异常和不完整记录。
+- 例如 `LMTX:20 15` 按原始字节解析时 Key_Size 为 21，超出 7–16 字节范围。即使同链路前有 `FE 1F 01`（升功率）或 `FE 1F 00`（降功率），也只按 `context_hint` 报告疑似缺少 FE，不能直接认定收到了功率控制回复。
 
 ### 日志导出格式
 
@@ -356,26 +369,27 @@ GUI 设置 → 日志导出 → 可选 JSON 或纯文本格式。切换后无需
 
 ## JSON 输出模式
 
-`--json` 标志使 CLI 输出机器可解析的 JSON，适合 AI Agent 消费：
+`--get-logs`、`--get-status` 和 `--get-hci` 的 JSON 响应包含 `success` 和 `data`。先检查退出码和 `success`，再读取相应字段。事件等待的匹配字段在顶层，持续监听按行处理。
 
 ```powershell
-# 获取日志的 JSON 格式
-& $CLI --json --get-logs 5
+$logs = & $CLI --get-logs 20 -p $port --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $logs.success) { throw '读取日志失败' }
+$logs.data.entries | Select-Object timestamp, port, level, raw_hex
 ```
 
-### 日志条目结构
+### 日志条目结构（`data.entries[]`）
 
 ```json
 {
   "timestamp": "17:51:12.366",
-  "level": "INFO",
-  "text": "TAS5751M: PowerOn done",
-  "raw_hex": "54 41 53 35 37 35 31 4D 3A 20 ...",
+  "level": "RX",
+  "text": "Ready",
+  "raw_hex": "52 65 61 64 79",
   "port": "COM7"
 }
 ```
 
-### 状态查询结构
+### 指定串口的状态查询结构（`--get-status -p PORT --json`）
 
 ```json
 {
@@ -384,7 +398,7 @@ GUI 设置 → 日志导出 → 可选 JSON 或纯文本格式。切换后无需
     "port": "COM7",
     "connected": true,
     "tab_index": 0,
-    "type": "serial",
+    "tab_type": "serial",
     "buffer_size": 5234,
     "rx_bytes": 12345,
     "tx_bytes": 678
@@ -399,11 +413,11 @@ GUI 设置 → 日志导出 → 可选 JSON 或纯文本格式。切换后无需
 | 现象 | 可能原因 | 排查方法 |
 |------|---------|---------|
 | CLI 提示缺少 DLL 或 Qt 插件 | 发行包文件不齐 | 从同一安装包或完整解压的便携包中调用 CLI |
-| `--get-status` 返回 `GUI 服务未运行` | GUI 未启动 | 启动 `serial-monitor.exe` |
-| `--get-status` 返回无连接 | 串口未连接 | GUI 中右键会话 → 连接，或 `& $CLI --connect COMX` |
+| CLI 提示 GUI 未运行 | GUI 未启动 | 启动 `serial-monitor.exe` |
+| 指定端口未找到或未连接 | 会话不存在或已断开 | 核对 `--list-tabs` 和目标端口，只读任务报告当前状态，连接需有授权 |
 | `--send-hex` 成功但无响应 | 设备未运行或协议不匹配 | 检查日志是否有周期性复位，确认协议帧格式 |
 | `--send-hex` 成功但无响应 | 波特率不匹配 | 检查设备实际波特率，使用 `--baudrate` 指定正确值 |
-| 日志出现 `�U` 等乱码 | HEX 未开启时的二进制数据 | 正常现象，加 `--hex` 查看原始字节 |
+| 文本日志中有不可解码的字符 | 设备返回二进制数据 | 使用 `--hex` 或 JSON 中的 `.data.entries[].raw_hex` 查看原始字节 |
 | CLI 提示 IPC 访问被拒绝 | Agent 的本机执行环境缺少 IPC 访问权限 | 使用同一 Windows 用户，并通过 Agent 的权限机制授权本机 CLI/IPC |
 | `--subscribe-tab` 退出后 GUI 打印乱码 | 终端输出被重定向 | 使用 `:quit` 正常退出，而非 `Ctrl+C` |
 
@@ -413,22 +427,21 @@ GUI 设置 → 日志导出 → 可选 JSON 或纯文本格式。切换后无需
 
 ### 烧录后验证启动日志
 
-根据实际硬件使用确认过的复位方式，然后抓取指定串口的启动日志。下面的例子假定 `$confirmedResetFrame` 已填入设备协议定义的复位帧。
+默认只读，先核对状态，再检查缓存中的启动顺序和异常。若任务明确要求复位且已确认复位帧和启动标志，可用一次 `--send-hex` 配合 `--wait-for`，避免遗漏快速启动日志。
 
 ```powershell
-$port = 'COM7'
 & $CLI --get-status -p $port --json
-& $CLI --send-hex $confirmedResetFrame -p $port
-# 若启动标志即将出现，先运行上面的等待命令。已经启动则直接读取缓存。
-& $CLI --json --get-logs 100 -p $port
+# 核对目标端口后再读取
+& $CLI --get-logs 100 -p $port --json
 ```
 
-### 本地终端会话
+### 本地终端会话（需已授权）
 
 创建终端、发送命令后，使用 `--subscribe-tab` 查看对应输出。订阅会进入交互模式，退出后仍可通过 Tab ID 继续操作。
 
 ```powershell
 $terminal = & $CLI --json --create-terminal cmd.exe | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $terminal.success -or $null -eq $terminal.data.tab_index) { throw '终端创建失败' }
 $tabIndex = $terminal.data.tab_index
 & $CLI --terminal-input 'dir' --tab-index $tabIndex
 & $CLI --subscribe-tab $tabIndex
