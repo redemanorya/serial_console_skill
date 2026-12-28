@@ -31,7 +31,7 @@ description: >
 
 Windows 安装包和便携版都包含 `serial-monitor.exe`、`serial-monitor-cli.exe` 及 Qt 运行库。在同一台 Windows 电脑、同一个用户会话中启动 GUI，并用本机 PowerShell 调用配套的 CLI。GUI 持有 COM 口，CLI 通过本机 IPC 与 GUI 交互。
 
-以下代码按顺序查找显式指定的 CLI、Windows 安装记录、默认安装目录及已配置的旧版便携目录。自定义安装路径会从安装记录读取。手动解压到其他目录的便携包，可以把 `SERIAL_MONITOR_CLI` 设为其中 CLI 的完整路径。
+以下代码依次查找显式指定的 CLI、Windows 安装记录、默认安装目录，以及 `EMBER_TOOL\dist` 根目录中的便携版。将 `EMBER_TOOL` 设为项目根目录即可启用便携版查找。旧版放在 `dist\version` 下。手动解压到其他目录，或需要使用特定版本时，将 `SERIAL_MONITOR_CLI` 设为配套 CLI 的完整路径。
 
 ```powershell
 # 可选，显式指定便携包或自定义安装目录中的 CLI
@@ -44,7 +44,21 @@ if ($env:SERIAL_MONITOR_CLI) {
     $registeredDir = Get-ItemPropertyValue -LiteralPath $uninstallKey -Name InstallLocation -ErrorAction SilentlyContinue
     $directories = @($registeredDir, (Join-Path $env:LOCALAPPDATA 'Programs\serial_console'))
     if ($env:EMBER_TOOL) {
-        $directories += Join-Path $env:EMBER_TOOL 'dist\SerialDebugPlatform-v2.0.0-rc1-Windows-x64-LogColor'
+        $dist = Join-Path $env:EMBER_TOOL 'dist'
+        $packagePattern = '^SerialDebugPlatform-v(?<version>\d+\.\d+\.\d+)(?:-rc(?<rc>[1-9]\d*))?-Windows-x64(?:-LogColor)?$'
+        $portable = foreach ($folder in (Get-ChildItem -LiteralPath $dist -Directory -ErrorAction SilentlyContinue)) {
+            if ($folder.Name -match $packagePattern -and
+                (Test-Path -LiteralPath (Join-Path $folder.FullName 'serial-monitor.exe') -PathType Leaf)) {
+                [pscustomobject]@{
+                    Directory = $folder.FullName
+                    Version = [version]$Matches['version']
+                    ReleaseOrder = if ($Matches['rc']) { [long]$Matches['rc'] } else { [long]::MaxValue }
+                }
+            }
+        }
+        foreach ($package in ($portable | Sort-Object -Property Version, ReleaseOrder -Descending)) {
+            $directories += $package.Directory
+        }
     }
 
     $CLI = foreach ($directory in $directories) {
@@ -81,6 +95,29 @@ $GUI = Join-Path (Split-Path -LiteralPath $CLI) 'serial-monitor.exe'
 
 ---
 
+## 选择日志读取方式
+
+- 用户只说“读一下日志”时，先读取目标串口当前缓存的最近记录。用 `& $CLI --get-logs 100 -p $port --json` 可一次读取最近 100 条，单次最多 500 条。先将 `$port` 设为已确认的串口。
+- 用户要求持续观察时，说明采样时长或停止条件。单独使用 `& $CLI -p $port --json` 会持续监听。需要对照蓝牙解析结果时，分批读取缓存并检查窗口重叠，保留原始顺序，对缺口单独说明。
+- 等待特定事件时使用下一节的等待命令。只读任务保持现有连接与显示设置，不清空日志、不发指令、不切换 DTR 或 RTS。
+
+## 按事件等待新数据（v2.0.2 起）
+
+先核对同目录 GUI 和 CLI 的版本与端口。用 `& $CLI --help` 检查是否支持 `--wait-for`。等待时保持当前 CLI 进程运行，给外层命令预留比 `--timeout` 更长的执行时间。只有等待命令运行期间才会监听，没有后台唤醒 Agent 的服务。
+
+```powershell
+$port = 'COM5'
+& $CLI -p $port --get-status --json
+& $CLI -p $port --wait-for "LineIn Play Init" --timeout 15 --json
+& $CLI -p $port --wait-hex "04 0E 04 01 03 0C 00" --timeout 5 --json
+```
+
+以上为独立示例，按实际目标选择。等待在 GUI 确认接收边界后开始，仅匹配该串口新收到的字节，可跨多次读取。文本为区分大小写的 UTF-8 字面量，HEX 必须为完整字节。超时按秒指定，默认 5，范围 1–3600。匹配即返回，无须等足超时时间。已有日志使用 `--get-logs N -p PORT --json` 回看，单次最多 500 条。
+
+等待结果 JSON 的 `success`、`port`、`sent_bytes`、`elapsed_ms` 在顶层。匹配时另有 `raw_hex`、`match_offset`、`match_bytes`、`timestamp`。偏移按字节计，返回的匹配窗口可能只含部分帧。按实际协议核验长度、ID、状态及 CRC。匹配到帧头不能判定命令成功。
+
+退出码 0 表示匹配，1 表示参数有误，2 表示 IPC 异常，4 表示端口、版本或写入错误，5 表示超时。异常时先查连接、收发计数和原始日志，禁止因等待失败直接重复发包。旧版 GUI 或 CLI 使用原有的状态查询、实时监听或日志回读流程。
+
 ## CLI 命令速查
 
 ### 状态与信息
@@ -89,7 +126,8 @@ $GUI = Join-Path (Split-Path -LiteralPath $CLI) 'serial-monitor.exe'
 |------|------|
 | `& $CLI --list` | 列出可用串口设备 |
 | `& $CLI --get-status` | 显示当前连接状态（含 Tab 索引、类型、RX/TX 统计） |
-| `& $CLI --get-logs N` | 获取最近 N 条日志（缓冲区上限 10000 行） |
+| `& $CLI --get-logs N` | 获取最近 N 条日志，单次最多 500 条，建议指定 -p PORT |
+| `& $CLI --get-hci N -p PORT --json` | 从最近 N 条记录读取 HCI、ACL/L2CAP、LMP 解析结果 |
 | `& $CLI --list-tabs` | 列出所有 Tab（串口/终端/SSH） |
 
 ### 连接管理
@@ -210,7 +248,7 @@ $GUI = Join-Path (Split-Path -LiteralPath $CLI) 'serial-monitor.exe'
 
 ```powershell
 # 设备启动后读取目标端口的日志
-Start-Sleep -Seconds 3
+# 若启动标志即将出现，先运行上面的等待命令。已经启动则直接读取缓存。
 
 # 获取启动日志
 & $CLI --get-logs 80 -p COM5
@@ -250,29 +288,16 @@ printf("[TRACE] function_name: checkpoint N\n");
 > 4. **每发一条命令后的等待时间** — 设备处理命令需要多久？
 > 5. **预期的正常响应格式** — 返回值范围、状态码含义？
 
-**通用发送模板**
+**发送并等待响应**
 
-将 `$confirmedFrame` 设为按实际协议构造并校验过的 HEX 帧。先记录当前日志或收发计数，再发送和读取新增响应。
-
-```powershell
-$port = 'COM5'
-& $CLI --send-hex $confirmedFrame -p $port
-Start-Sleep -Seconds 2
-& $CLI --get-logs 20 -p $port
-```
-
-**批量测试模板**
-
-将已确认的完整 HEX 帧按测试顺序填入 `$confirmedFrames`，并按设备响应时间调整等待时长。
+仅在已获授权且已核对协议时使用。将 `$confirmedFrame` 和 `$expectedReply` 分别设为确认过的请求及响应 HEX 字节。用同一条命令等待响应，避免发完再启动监听时错过快速回复。文本命令使用 `--send` 时自动追加 CRLF。
 
 ```powershell
 $port = 'COM5'
-foreach ($frame in $confirmedFrames) {
-    & $CLI --send-hex $frame -p $port
-    Start-Sleep -Seconds 1
-    & $CLI --get-logs 8 -p $port
-}
+& $CLI -p $port --send-hex $confirmedFrame --wait-hex $expectedReply --timeout 5 --json
 ```
+
+批量测试逐条核验后再发送下一条。未确认预期响应时，保留请求前的收发计数，发送一次后对照新增日志和计数。若用户要求分步反馈，每步等待确认。
 
 ### 5. 验证响应
 
@@ -287,9 +312,9 @@ foreach ($frame in $confirmedFrames) {
 
 ### 自定义波特率
 
-创建会话或更改配置时，波特率下拉框末尾有"自定义..."选项。选中后可手动输入任意波特率值（1 ~ 2^31-1），无上限限制。
+新建会话或更改配置时，可用「自定义…」输入 1–2147483647 的整数，或用「管理波特率…」添加、删除、升序排列并选择回填。实际支持范围取决于设备和驱动。
 
-CLI 也支持任意波特率：
+CLI 也可指定驱动支持的波特率。
 
 ```powershell
 & $CLI --connect COM7 --baudrate 500000   # 自定义波特率
@@ -298,7 +323,30 @@ CLI 也支持任意波特率：
 
 ### 更改串口配置 (无需重建会话)
 
-右键 Tab 标签 → **"更改配置"** → 断开串口 → 弹出配置窗口（可修改串口号/波特率/数据位/校验位/停止位）→ 保存后自动重连，日志中插入 `--- 已重连 @ 波特率 数据位校验位停止位 ---` 分隔线。取消则用旧参数重连。
+使用串口栏齿轮或「更改配置」。确认保存后按新的端口、波特率、数据位、校验位、停止位和流控重连。取消不应用修改。
+
+### GUI 专用功能
+
+- 独立的原始 H4 串口选择「HCI (H4)」，点击帧查看字段。普通日志串口保留自动、文本或 HEX。空闲间隔、固定长度、HEX 分隔符仅改变接收分包展示。CLI 等待基于原始 RX。
+- 混合日志保留「自动」或「文本」，在对应串口栏点击「HCI 解析」即可为已缓存和后续日志添加可展开的注释。选中文字后右键「解析选中数据」可单独解析。右键「清除解析结果」只关闭注释，复制、搜索、导出继续使用原文。
+- 「信号」控制 DTR 和 RTS，硬件流控接管 RTS。这些操作可能复位设备，先确认接线及用户意图。「定时」立即首发，断线停止，不会自动恢复。测试前排除正在运行的重复发送。
+- 日志区域点击切换当前栏。Ctrl+滚轮对选中栏临时缩放，Ctrl+0 复原。设置中的 10–36 px 默认字号、日志及时间戳颜色可持久化。
+- Windows 在线更新重启时会中断 CLI 和会话。用户确认升级完成后，重新核对同目录 CLI 版本和端口状态。
+
+### 读取蓝牙结构化日志（v2.0.2）
+
+先用 `& $CLI --help` 确认含有 `--get-hci`，并使用同一套 GUI 和 CLI。以下示例的 COM9 需换为已确认的目标串口。
+
+```powershell
+& $CLI --get-hci 120 -p COM9 --json
+```
+
+- 这是只读 IPC 查询，无需打开 GUI 的解析开关。单独调用，必须传 `-p PORT`。N 为最近 1–500 条缓存记录，结果不受暂停和显示筛选影响。
+- 先检查 `success`，再看 `data.port`、`data.scanned_count`、`data.frame_count` 和 `data.frames[]`。没有可识别帧时返回空数组。旧版 GUI 不支持该命令时回退到 `--get-logs N -p PORT --json`。
+- 每帧含 `row`（当前窗口内从 0 开始的首行）、`line_count`、`timestamp`、`protocol`、`type`、`direction`、`source`、`raw`、`complete`、`title` 和 `fields`。按帧类型读取 `opcode`、`event_code`、`handle`、`status`、`link_quality`、`rssi`、`cid` 等可选字段。链路质量是无符号值，与带符号 RSSI 分开处理。
+- `source=text` 时 `direction` 来自设备打印的方向标签，可能为空。电脑收到的日志（`serial_level=RX`）可以描述设备的 TX。不要据此推断电脑发送了命令。`raw` 是提取的协议字节，核对原串口内容请读取 `--get-logs` 的 `raw_hex`。
+- `complete=false` 表示字节不足，核对 `size` 和 `expected_size`，等待后续日志再查询。若窗口切掉了帧头，增大 N 重读。不要自行补字节或自动重发。
+- `header_incomplete=true` 时，`expected_size` 仅表示帧头长度。遇到 `mixed_log=true` 或 `validation=invalid`，对照原文报告 `warnings`。把 `context_hint` 和 `candidate_raw` 作为推测单独列出，不覆盖 `raw`，也不把候选计作完整帧。
 
 ### 日志导出格式
 
@@ -371,7 +419,7 @@ GUI 设置 → 日志导出 → 可选 JSON 或纯文本格式。切换后无需
 $port = 'COM7'
 & $CLI --get-status -p $port --json
 & $CLI --send-hex $confirmedResetFrame -p $port
-Start-Sleep -Seconds 3
+# 若启动标志即将出现，先运行上面的等待命令。已经启动则直接读取缓存。
 & $CLI --json --get-logs 100 -p $port
 ```
 
